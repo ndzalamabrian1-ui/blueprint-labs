@@ -1,57 +1,147 @@
-import React, { useEffect, useRef, useState } from 'react';
-import * as THREE from 'three';
+import { useMemo, useState } from 'react';
 import {
-  loadBaselineConfig,
+  EXPERIMENT_DEFINITIONS,
+  MATERIAL_PRESETS,
   configToBeamParams,
+  exportExperimentState,
+  findMaterialPresetByModulus,
+  loadBaselineConfig,
   runAnalyticalSolver,
   validateBeamParams,
-  calculateBeamDisplacementAtX,
-  exportExperimentState,
   type BeamParams,
+  type ExperimentType,
   type SimulationResult,
 } from './beam';
-import './styles.css';
+import {
+  DEFAULT_FEM_ELEMENTS,
+  MAX_FEM_ELEMENTS,
+  MIN_FEM_ELEMENTS,
+  runFemBeamSolver,
+  type FemSimulationResult,
+} from './fem';
+import { BeamViewport } from './BeamViewport';
+import { BeamDiagrams } from './BeamDiagrams';
+
+const BASELINE_CONFIG = loadBaselineConfig();
+const BASELINE_PARAMS = configToBeamParams(BASELINE_CONFIG);
+const DEFAULT_EXPERIMENT: ExperimentType = 'cantilever-point';
+const DEFAULT_VISUAL_SCALE = 100;
+const MIN_VISUAL_SCALE = 1;
+const MAX_VISUAL_SCALE = 1000;
+
+function clampVisualScale(value: number): number {
+  if (!Number.isFinite(value)) return MIN_VISUAL_SCALE;
+  return Math.min(Math.max(value, MIN_VISUAL_SCALE), MAX_VISUAL_SCALE);
+}
+
+function clampElements(value: number): number {
+  if (!Number.isFinite(value)) return DEFAULT_FEM_ELEMENTS;
+  return Math.min(Math.max(Math.round(value), MIN_FEM_ELEMENTS), MAX_FEM_ELEMENTS);
+}
 
 function formatMeters(value: number): string {
   return `${value.toFixed(6)} m`;
 }
 
 function formatMillimeters(value: number): string {
-  return `${(value * 1000).toFixed(3)} mm`;
+  return `${value.toFixed(3)} mm`;
 }
 
-type SceneReference = {
-  scene: THREE.Scene;
-  camera: THREE.PerspectiveCamera;
-  renderer: THREE.WebGLRenderer;
-  experimentRoot: THREE.Group;
-  support: THREE.Mesh;
-  supportGeometry: THREE.BoxGeometry;
-  supportMaterial: THREE.MeshStandardMaterial;
-  beamGroup: THREE.Group;
-  loadMarker: THREE.Mesh;
-  loadMarkerGeometry: THREE.SphereGeometry;
-  loadMarkerMaterial: THREE.MeshStandardMaterial;
-  loadArrow: THREE.ArrowHelper;
-  lights: THREE.Light[];
-};
+function formatScientific(value: number): string {
+  if (value === 0) return '0';
+  return value.toExponential(2);
+}
 
 export default function App() {
-  const baseline = loadBaselineConfig();
-  const baselineParams = configToBeamParams(baseline);
-
-  const [draftParams, setDraftParams] = useState<BeamParams>(baselineParams);
-  const [committedParams, setCommittedParams] = useState<BeamParams>(baselineParams);
-  const [committedResult, setCommittedResult] = useState<SimulationResult | null>(null);
+  const [experimentType, setExperimentType] = useState<ExperimentType>(DEFAULT_EXPERIMENT);
+  const [committedExperiment, setCommittedExperiment] = useState<ExperimentType>(DEFAULT_EXPERIMENT);
+  const [draftParams, setDraftParams] = useState<BeamParams>(BASELINE_PARAMS);
+  const [committedParams, setCommittedParams] = useState<BeamParams>(BASELINE_PARAMS);
+  const [femElements, setFemElements] = useState<number>(DEFAULT_FEM_ELEMENTS);
+  const [committedResult, setCommittedResult] = useState<SimulationResult | null>(() => {
+    try {
+      return runAnalyticalSolver(BASELINE_PARAMS, DEFAULT_EXPERIMENT);
+    } catch (err) {
+      console.error('Failed to initialize baseline result:', err);
+      return null;
+    }
+  });
+  const [femResult, setFemResult] = useState<FemSimulationResult | null>(() => {
+    try {
+      return runFemBeamSolver(BASELINE_PARAMS, DEFAULT_EXPERIMENT, DEFAULT_FEM_ELEMENTS);
+    } catch (err) {
+      console.error('Failed to initialize FE solver:', err);
+      return null;
+    }
+  });
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [visualScale, setVisualScale] = useState<number>(100);
-  const sceneRef = useRef<SceneReference | null>(null);
-  const mountRef = useRef<HTMLDivElement | null>(null);
-  const resizeObserverRef = useRef<ResizeObserver | null>(null);
+  const [visualScale, setVisualScale] = useState<number>(DEFAULT_VISUAL_SCALE);
+  const [showReferenceBeam, setShowReferenceBeam] = useState<boolean>(true);
+  const [showFemNodes, setShowFemNodes] = useState<boolean>(true);
+  const [showStressHeatmap, setShowStressHeatmap] = useState<boolean>(false);
+  const [resetViewSignal, setResetViewSignal] = useState<number>(0);
+
+  const effectiveVisualScale = clampVisualScale(visualScale);
+  const effectiveElements = clampElements(femElements);
+  const activeDraftDef = EXPERIMENT_DEFINITIONS[experimentType];
+  const activeCommittedDef = EXPERIMENT_DEFINITIONS[committedExperiment];
+  const matchedMaterial = findMaterialPresetByModulus(draftParams.youngsModulus);
+
+  const runCommittedSolvers = (
+    params: BeamParams,
+    expType: ExperimentType,
+    elements: number
+  ) => {
+    const analytical = runAnalyticalSolver(params, expType);
+    const numerical = runFemBeamSolver(params, expType, elements);
+    setCommittedParams({ ...params });
+    setCommittedExperiment(expType);
+    setCommittedResult(analytical);
+    setFemResult(numerical);
+    setValidationError(null);
+  };
 
   const updateDraftParam = (key: keyof BeamParams, value: number) => {
     setDraftParams((prev) => ({ ...prev, [key]: value }));
     setValidationError(null);
+  };
+
+  const handleExperimentChange = (nextType: ExperimentType) => {
+    const nextDef = EXPERIMENT_DEFINITIONS[nextType];
+    const nextParams: BeamParams = {
+      ...draftParams,
+      load: nextDef.defaultLoad,
+    };
+    setExperimentType(nextType);
+    setDraftParams(nextParams);
+
+    const error = validateBeamParams(nextParams);
+    if (error) {
+      setValidationError(error);
+      return;
+    }
+
+    try {
+      runCommittedSolvers(nextParams, nextType, effectiveElements);
+    } catch (err) {
+      setValidationError(err instanceof Error ? err.message : 'Solver error');
+    }
+  };
+
+  const handleMaterialChange = (presetId: string) => {
+    const preset = MATERIAL_PRESETS.find((item) => item.id === presetId);
+    if (!preset) return;
+    updateDraftParam('youngsModulus', preset.youngsModulus);
+  };
+
+  const handleFemElementsChange = (raw: number) => {
+    setFemElements(raw);
+    const clamped = clampElements(raw);
+    try {
+      setFemResult(runFemBeamSolver(committedParams, committedExperiment, clamped));
+    } catch (err) {
+      setValidationError(err instanceof Error ? err.message : 'FE solver error');
+    }
   };
 
   const handleRun = () => {
@@ -62,27 +152,62 @@ export default function App() {
     }
 
     try {
-      const result = runAnalyticalSolver(draftParams);
-      setCommittedParams({ ...draftParams });
-      setCommittedResult(result);
-      setValidationError(null);
+      runCommittedSolvers(draftParams, experimentType, effectiveElements);
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : 'Unknown error');
     }
   };
 
   const handleReset = () => {
-    setDraftParams(baselineParams);
-    setCommittedParams(baselineParams);
-    setVisualScale(100);
+    setExperimentType(DEFAULT_EXPERIMENT);
+    setDraftParams(BASELINE_PARAMS);
+    setFemElements(DEFAULT_FEM_ELEMENTS);
+    setVisualScale(DEFAULT_VISUAL_SCALE);
+    setShowReferenceBeam(true);
+    setShowFemNodes(true);
+    setShowStressHeatmap(false);
+    setResetViewSignal((n) => n + 1);
     try {
-      const result = runAnalyticalSolver(baselineParams);
-      setCommittedResult(result);
-      setValidationError(null);
+      runCommittedSolvers(BASELINE_PARAMS, DEFAULT_EXPERIMENT, DEFAULT_FEM_ELEMENTS);
     } catch (err) {
       setValidationError(err instanceof Error ? err.message : 'Unknown error');
     }
   };
+
+  const exportJson = useMemo(() => {
+    const femSummary = femResult
+      ? {
+          solver: femResult.solver,
+          elementCount: femResult.elementCount,
+          nodeCount: femResult.nodeCount,
+          criticalDisplacementM: femResult.criticalDisplacementM,
+          criticalDisplacementMm: femResult.criticalDisplacementMm,
+          absErrorM: femResult.absErrorM,
+          relativeErrorPct: femResult.relativeErrorPct,
+          maxResidual: femResult.maxResidual,
+        }
+      : null;
+
+    return exportExperimentState(BASELINE_CONFIG, committedParams, committedResult, effectiveVisualScale, {
+      experimentType: committedExperiment,
+      femSummary,
+      visualization: {
+        deformationScale: effectiveVisualScale,
+        showReferenceBeam,
+        showFemNodes,
+        showStressHeatmap,
+      },
+    });
+  }, [
+    committedParams,
+    committedResult,
+    committedExperiment,
+    femResult,
+    effectiveVisualScale,
+    showReferenceBeam,
+    showFemNodes,
+    showStressHeatmap,
+  ]);
 
   const handleExport = () => {
     if (!committedResult) {
@@ -90,12 +215,11 @@ export default function App() {
       return;
     }
     try {
-      const json = exportExperimentState(baseline, committedParams, committedResult, visualScale);
-      const blob = new Blob([json], { type: 'application/json' });
+      const blob = new Blob([exportJson], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `cantilever-beam-${new Date().toISOString().split('T')[0]}.json`;
+      link.download = `${committedExperiment}-${new Date().toISOString().split('T')[0]}.json`;
       link.click();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -103,227 +227,88 @@ export default function App() {
     }
   };
 
-  // Initialize scene once on mount
-  useEffect(() => {
-    if (!mountRef.current || sceneRef.current) return;
-
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color('#eef2ff');
-
-    const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 1000);
-    camera.position.set(0, 0.25, 5.2);
-
-    const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.setSize(mountRef.current.clientWidth, 480);
-    mountRef.current.innerHTML = '';
-    mountRef.current.appendChild(renderer.domElement);
-
-    // Lighting
-    const ambient = new THREE.AmbientLight(0xffffff, 1.2);
-    scene.add(ambient);
-
-    const directional = new THREE.DirectionalLight(0xffffff, 1.2);
-    directional.position.set(2, 4, 3);
-    scene.add(directional);
-
-    const lights = [ambient, directional];
-
-    // Experiment coordinate system root
-    const experimentRoot = new THREE.Group();
-    experimentRoot.name = 'experimentRoot';
-    scene.add(experimentRoot);
-
-    // Support at x = 0 (fixed end)
-    const supportGeometry = new THREE.BoxGeometry(0.28, 0.6, 0.5);
-    const supportMaterial = new THREE.MeshStandardMaterial({ color: '#334155' });
-    const support = new THREE.Mesh(supportGeometry, supportMaterial);
-    support.position.set(0, 0, 0);
-    support.name = 'support';
-    experimentRoot.add(support);
-
-    // Beam group for segmented geometry
-    const beamGroup = new THREE.Group();
-    beamGroup.name = 'beamGroup';
-    experimentRoot.add(beamGroup);
-
-    // Load marker at x = L (free end)
-    const loadMarkerGeometry = new THREE.SphereGeometry(0.06, 16, 16);
-    const loadMarkerMaterial = new THREE.MeshStandardMaterial({ color: '#ef4444' });
-    const loadMarker = new THREE.Mesh(loadMarkerGeometry, loadMarkerMaterial);
-    loadMarker.position.set(committedParams.length, 0, 0);
-    loadMarker.name = 'loadMarker';
-    experimentRoot.add(loadMarker);
-
-    // Load arrow at x = L (free end)
-    const loadArrow = new THREE.ArrowHelper(
-      new THREE.Vector3(0, -1, 0),
-      new THREE.Vector3(committedParams.length, 0, 0),
-      0.75,
-      0xff0000
-    );
-    loadArrow.name = 'loadArrow';
-    experimentRoot.add(loadArrow);
-
-    const animate = () => {
-      renderer.render(scene, camera);
-      requestAnimationFrame(animate);
-    };
-    animate();
-
-    // Resize observer
-    const observeResize = () => {
-      if (!mountRef.current) return;
-      const width = mountRef.current.clientWidth;
-      const height = 480;
-      renderer.setSize(width, height);
-      camera.aspect = width / height;
-      camera.updateProjectionMatrix();
-    };
-
-    const observer = new ResizeObserver(() => {
-      observeResize();
-    });
-    observer.observe(mountRef.current);
-    resizeObserverRef.current = observer;
-
-    sceneRef.current = {
-      scene,
-      camera,
-      renderer,
-      experimentRoot,
-      support,
-      supportGeometry,
-      supportMaterial,
-      beamGroup,
-      loadMarker,
-      loadMarkerGeometry,
-      loadMarkerMaterial,
-      loadArrow,
-      lights,
-    };
-
-    return () => {
-      if (resizeObserverRef.current) {
-        resizeObserverRef.current.disconnect();
-        resizeObserverRef.current = null;
-      }
-      renderer.dispose();
-      if (mountRef.current && renderer.domElement.parentNode === mountRef.current) {
-        mountRef.current.removeChild(renderer.domElement);
-      }
-      sceneRef.current = null;
-    };
-  }, []);
-
-  // Update load marker and arrow positions when committed parameters change
-  useEffect(() => {
-    if (!sceneRef.current) return;
-
-    const { loadMarker, loadArrow } = sceneRef.current;
-
-    loadMarker.position.set(committedParams.length, 0, 0);
-    loadArrow.position.set(committedParams.length, 0, 0);
-  }, [committedParams]);
-
-  // Update beam visualization when committed result or visualization scale changes
-  useEffect(() => {
-    if (!sceneRef.current || !committedResult) return;
-
-    const { beamGroup } = sceneRef.current;
-
-    // Clear existing beam segments
-    while (beamGroup.children.length > 0) {
-      const child = beamGroup.children[0];
-      if (child instanceof THREE.Mesh) {
-        if (child.geometry instanceof THREE.BufferGeometry) {
-          child.geometry.dispose();
-        }
-        if (child.material instanceof THREE.Material) {
-          child.material.dispose();
-        }
-      }
-      beamGroup.removeChild(child);
-    }
-
-    // Create segmented bent beam from committed parameters and result
-    const segments = 12;
-    const beamMaterial = new THREE.MeshStandardMaterial({
-      color: '#2563eb',
-      metalness: 0.2,
-      roughness: 0.4,
-    });
-
-    const scaledDisplacement = committedResult.tipDisplacementM * visualScale;
-
-    for (let i = 0; i < segments; i++) {
-      const xStart = (i / segments) * committedParams.length;
-      const xEnd = ((i + 1) / segments) * committedParams.length;
-
-      const segmentLength = committedParams.length / segments;
-      const yStart = calculateBeamDisplacementAtX(xStart, committedParams.length, scaledDisplacement);
-      const yEnd = calculateBeamDisplacementAtX(xEnd, committedParams.length, scaledDisplacement);
-      const yMid = (yStart + yEnd) / 2;
-
-      const segmentGeometry = new THREE.BoxGeometry(segmentLength, committedParams.height, committedParams.width);
-      const segment = new THREE.Mesh(segmentGeometry, beamMaterial);
-
-      segment.position.x = (xStart + xEnd) / 2;
-      segment.position.y = yMid;
-
-      const angle = Math.atan2(yEnd - yStart, segmentLength);
-      segment.rotation.z = angle;
-
-      beamGroup.add(segment);
-    }
-  }, [committedResult, visualScale, committedParams]);
-
-  // Initialize with baseline result on mount
-  useEffect(() => {
-    try {
-      const result = runAnalyticalSolver(baselineParams);
-      setCommittedResult(result);
-    } catch (err) {
-      console.error('Failed to initialize baseline result:', err);
-    }
-  }, []);
+  const isYielding =
+    committedResult?.safetyFactor !== null &&
+    committedResult?.safetyFactor !== undefined &&
+    committedResult.safetyFactor < 1;
 
   return (
     <div className="app-shell">
       <aside className="panel">
         <h1>Blueprint Labs</h1>
-        <p className="subtitle">Cantilever beam experiment</p>
+        <p className="subtitle">Beam mechanics &amp; solver comparison</p>
 
         <div className="control-group">
           <label>
-            Length (m)
-            <input
-              type="number"
-              step="0.01"
-              value={draftParams.length}
-              onChange={(event) => updateDraftParam('length', Number(event.target.value))}
-            />
+            Experiment
+            <select
+              value={experimentType}
+              onChange={(event) => handleExperimentChange(event.target.value as ExperimentType)}
+            >
+              {Object.values(EXPERIMENT_DEFINITIONS).map((def) => (
+                <option key={def.id} value={def.id}>
+                  {def.label}
+                </option>
+              ))}
+            </select>
           </label>
 
           <label>
-            Width (m)
-            <input
-              type="number"
-              step="0.01"
-              value={draftParams.width}
-              onChange={(event) => updateDraftParam('width', Number(event.target.value))}
-            />
+            Material preset
+            <select
+              value={matchedMaterial?.id ?? 'custom'}
+              onChange={(event) => handleMaterialChange(event.target.value)}
+            >
+              {MATERIAL_PRESETS.map((preset) => (
+                <option key={preset.id} value={preset.id}>
+                  {preset.name} ({(preset.youngsModulus / 1e9).toFixed(0)} GPa)
+                </option>
+              ))}
+              <option value="custom">Custom</option>
+            </select>
           </label>
 
-          <label>
-            Height (m)
-            <input
-              type="number"
-              step="0.01"
-              value={draftParams.height}
-              onChange={(event) => updateDraftParam('height', Number(event.target.value))}
-            />
-          </label>
+          <div className="input-row">
+            <label>
+              Length (m)
+              <input
+                type="number"
+                step="0.01"
+                value={draftParams.length}
+                onChange={(event) => updateDraftParam('length', Number(event.target.value))}
+              />
+            </label>
+            <label>
+              Width (m)
+              <input
+                type="number"
+                step="0.01"
+                value={draftParams.width}
+                onChange={(event) => updateDraftParam('width', Number(event.target.value))}
+              />
+            </label>
+          </div>
+
+          <div className="input-row">
+            <label>
+              Height (m)
+              <input
+                type="number"
+                step="0.01"
+                value={draftParams.height}
+                onChange={(event) => updateDraftParam('height', Number(event.target.value))}
+              />
+            </label>
+            <label>
+              {activeDraftDef.loadLabel} ({activeDraftDef.loadUnit})
+              <input
+                type="number"
+                step={activeDraftDef.loadStep}
+                value={draftParams.load}
+                onChange={(event) => updateDraftParam('load', Number(event.target.value))}
+              />
+            </label>
+          </div>
 
           <label>
             Young's modulus (Pa)
@@ -335,30 +320,60 @@ export default function App() {
             />
           </label>
 
-          <label>
-            Load (N)
-            <input
-              type="number"
-              step="10"
-              value={draftParams.load}
-              onChange={(event) => updateDraftParam('load', Number(event.target.value))}
-            />
-          </label>
-
-          <label>
-            Visual deformation scale
-            <input
-              type="number"
-              min="1"
-              max="1000"
-              value={visualScale}
-              onChange={(event) => setVisualScale(Number(event.target.value))}
-            />
-          </label>
+          <div className="input-row">
+            <label>
+              FE elements
+              <input
+                type="number"
+                min={MIN_FEM_ELEMENTS}
+                max={MAX_FEM_ELEMENTS}
+                value={femElements}
+                onChange={(event) => handleFemElementsChange(Number(event.target.value))}
+              />
+            </label>
+            <label>
+              Visual scale (×)
+              <input
+                type="number"
+                min={MIN_VISUAL_SCALE}
+                max={MAX_VISUAL_SCALE}
+                value={visualScale}
+                onChange={(event) => setVisualScale(Number(event.target.value))}
+              />
+            </label>
+          </div>
         </div>
 
+        <fieldset className="toggle-group">
+          <legend>Viewport overlays</legend>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={showReferenceBeam}
+              onChange={(event) => setShowReferenceBeam(event.target.checked)}
+            />
+            Undeformed reference
+          </label>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={showStressHeatmap}
+              onChange={(event) => setShowStressHeatmap(event.target.checked)}
+            />
+            Stress heatmap
+          </label>
+          <label className="checkbox-label">
+            <input
+              type="checkbox"
+              checked={showFemNodes}
+              onChange={(event) => setShowFemNodes(event.target.checked)}
+            />
+            FE mesh nodes
+          </label>
+        </fieldset>
+
         {validationError && (
-          <div className="error-box">
+          <div className="error-box" role="alert">
             <p>{validationError}</p>
           </div>
         )}
@@ -371,24 +386,114 @@ export default function App() {
 
         {committedResult && (
           <div className="result-box">
-            <h3>Analytical Reference</h3>
-            <p>Tip displacement: {formatMeters(committedResult.tipDisplacementM)}</p>
-            <p>Tip displacement: {formatMillimeters(committedResult.tipDisplacementMm)}</p>
-            <p className="visual-note">Visual deformation scale: {visualScale}×</p>
-            <p className="model-note">Model: Euler-Bernoulli cantilever</p>
+            <div className="result-header">
+              <h3>Analytical Reference</h3>
+              <span className="formula-pill">{activeCommittedDef.formula}</span>
+            </div>
+            <dl className="metrics-list">
+              <div>
+                <dt>Displacement</dt>
+                <dd>{formatMeters(committedResult.tipDisplacementM)}</dd>
+              </div>
+              <div>
+                <dt>Displacement (mm)</dt>
+                <dd>{formatMillimeters(committedResult.tipDisplacementMm)}</dd>
+              </div>
+              <div>
+                <dt>Max bending moment</dt>
+                <dd>{committedResult.maxMomentNm.toFixed(1)} N·m</dd>
+              </div>
+              <div>
+                <dt>Max shear force</dt>
+                <dd>{committedResult.maxShearN.toFixed(1)} N</dd>
+              </div>
+              <div>
+                <dt>Max bending stress</dt>
+                <dd>{(committedResult.maxStressPa / 1e6).toFixed(2)} MPa</dd>
+              </div>
+              {committedResult.safetyFactor !== null && (
+                <div>
+                  <dt>Safety factor</dt>
+                  <dd className={isYielding ? 'status-danger' : 'status-ok'}>
+                    {committedResult.safetyFactor.toFixed(2)}× {isYielding ? '(yields)' : '(elastic)'}
+                  </dd>
+                </div>
+              )}
+            </dl>
+            <p className="visual-note">Visual scale: {effectiveVisualScale}× · {activeCommittedDef.criticalLocationLabel}</p>
             <p className="time-note">Calculated: {new Date(committedResult.calculatedAt).toLocaleTimeString()}</p>
           </div>
         )}
+
+        {femResult && (
+          <div className="result-box comparison-box">
+            <h3>Analytical vs. FE Comparison</h3>
+            <dl className="metrics-list">
+              <div>
+                <dt>Mesh</dt>
+                <dd>{femResult.elementCount} elem / {femResult.nodeCount} nodes</dd>
+              </div>
+              <div>
+                <dt>FE displacement</dt>
+                <dd>{formatMillimeters(femResult.criticalDisplacementMm)}</dd>
+              </div>
+              <div>
+                <dt>Relative error</dt>
+                <dd>{formatScientific(femResult.relativeErrorPct)}%</dd>
+              </div>
+              <div>
+                <dt>Max residual</dt>
+                <dd>{formatScientific(femResult.maxResidual)} N</dd>
+              </div>
+            </dl>
+          </div>
+        )}
+
+        <details className="json-inspector">
+          <summary>Experiment JSON preview</summary>
+          <pre>{exportJson}</pre>
+        </details>
       </aside>
 
       <main className="viewport-panel">
         <div className="canvas-header">
-          <span>Engineering viewport</span>
-          {committedResult && (
-            <span>{formatMeters(committedResult.tipDisplacementM)} actual displacement</span>
-          )}
+          <div>
+            <span className="viewport-title">{activeCommittedDef.shortLabel}</span>
+            <span className="viewport-hint">Drag to orbit · Scroll to zoom</span>
+          </div>
+          <div className="canvas-header-actions">
+            {committedResult && (
+              <span className="displacement-badge">
+                {formatMeters(committedResult.tipDisplacementM)} ({formatMillimeters(committedResult.tipDisplacementMm)})
+              </span>
+            )}
+            <button
+              type="button"
+              className="secondary compact"
+              onClick={() => setResetViewSignal((n) => n + 1)}
+            >
+              Reset view
+            </button>
+          </div>
         </div>
-        <div ref={mountRef} className="viewport-canvas" />
+
+        <BeamViewport
+          params={committedParams}
+          result={committedResult}
+          femResult={femResult}
+          experimentType={committedExperiment}
+          visualScale={effectiveVisualScale}
+          showReferenceBeam={showReferenceBeam}
+          showFemNodes={showFemNodes}
+          showStressHeatmap={showStressHeatmap}
+          resetViewSignal={resetViewSignal}
+        />
+
+        <BeamDiagrams
+          params={committedParams}
+          experimentType={committedExperiment}
+          femResult={femResult}
+        />
       </main>
     </div>
   );

@@ -30,5 +30,13 @@
     "formula": "F * L^3 / (3 * E * I)",
     "secondaryFormula": "I = b * h^3 / 12",
     "approxDisplacementM": 0.0016
-  }
+  },
+  "assumptions": [
+    "Linear elastic, homogeneous, isotropic material",
+    "Small deflections and rotations (Euler-Bernoulli beam theory)",
+    "Uniform rectangular cross-section",
+    "Point load applied at the free end along the downward vertical axis",
+    "Negligible shear deformation and beam self-weight",
+    "Rigidly clamped fixed end at x = 0"
+  ]
 }
